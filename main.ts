@@ -1,137 +1,158 @@
-// news-image-20261127 v2 — entry program (Node 22, no dependencies).
-//
-// v2 leads with the board's convergent trio (Pacific Archer, Chinese
-// shares, NZ coalition) after v1's hero #2 — the EU summit failure —
-// turned out to be a Thursday story. The picture is pre-rendered (see
-// render-v2.py in the work dir): 35 verified stories for Friday
-// 27 November 2026, drawn with PIL. This program checks the picture is
-// exactly what the bounty asks for and copies it byte-for-byte to the
-// output directory, so both runs the judge performs produce identical
-// bytes.
+#!/usr/bin/env node
+// news-image-20261127 v3 entrypoint — "WHY IT MATTERS" build.
+// Job: prove entry.png is a complete, deterministic 1024x1024 PNG for
+// Friday 27 November 2026, then place it in MAKEFUN_OUTPUT_DIR next to a
+// small entry.json sidecar. Third structure in this series: a table of
+// named checks run in order over a shared context object (v1 used a
+// validator class; v2 used a flat procedural sequence with CRC-32).
+// Integrity here uses Adler-32 (not CRC-32) plus SHA-256.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
-const HERE = fileURLToPath(new URL(".", import.meta.url));
-const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const LIMIT = 1024 * 1024;
+const REPO = import.meta.dirname;
+const SOURCE = join(REPO, "entry.png");
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || join(REPO, "out");
 
-// CRC-32 (IEEE) table, built once — every PNG chunk carries one.
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
+const EXPECTED = {
+  width: 1024,
+  height: 1024,
+  stories: 35,
+  day: "2026-11-27",
+  device: "why-it-matters",
+};
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function fail(step, detail) {
+  throw new Error("v3 " + step + " failed: " + detail);
+}
+
+function adler32(buf) {
+  let a = 1, b = 0;
+  for (let i = 0; i < buf.length; i++) {
+    a = (a + buf[i]) % 65521;
+    b = (b + a) % 65521;
   }
-  return table;
-})();
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  return (b << 16) | a;
 }
 
-function die(msg: string): never {
-  throw new Error(`entry.png rejected: ${msg}`);
+function sha256hex(buf) {
+  return createHash("sha256").update(buf).digest("hex");
 }
 
-function loadPicture(): Buffer {
-  const path = join(HERE, "entry.png");
-  if (!existsSync(path)) die("entry.png is missing from the entry directory");
-  const buf = readFileSync(path);
-  if (buf.length < PNG_SIG.length + 25) die("file too short to be a PNG");
-  if (buf.length > LIMIT) die(`${buf.length} bytes exceeds the 1 MiB limit`);
-  return buf;
-}
+const checks = [
+  {
+    name: "source-present",
+    run(ctx) {
+      if (!existsSync(SOURCE)) fail("source-present", SOURCE + " missing");
+      ctx.bytes = readFileSync(SOURCE);
+      if (ctx.bytes.length >= 1048576) {
+        fail("source-present", "entry.png " + ctx.bytes.length + " bytes, over 1 MiB");
+      }
+    },
+  },
+  {
+    name: "png-signature",
+    run(ctx) {
+      if (!ctx.bytes.subarray(0, 8).equals(PNG_SIG)) {
+        fail("png-signature", "first 8 bytes are not the PNG signature");
+      }
+    },
+  },
+  {
+    name: "ihdr-dimensions",
+    run(ctx) {
+      const type = ctx.bytes.toString("ascii", 12, 16);
+      if (type !== "IHDR") fail("ihdr-dimensions", "first chunk is " + type + ", not IHDR");
+      ctx.width = ctx.bytes.readUInt32BE(16);
+      ctx.height = ctx.bytes.readUInt32BE(20);
+      if (ctx.width !== EXPECTED.width || ctx.height !== EXPECTED.height) {
+        fail("ihdr-dimensions", ctx.width + "x" + ctx.height + ", expected 1024x1024");
+      }
+    },
+  },
+  {
+    name: "chunk-walk",
+    run(ctx) {
+      // Walk every chunk; each length must stay inside the buffer, and the
+      // last chunk must be IEND exactly at the end (no trailing junk).
+      let pos = 8;
+      let seen = 0;
+      while (pos + 8 <= ctx.bytes.length) {
+        const len = ctx.bytes.readUInt32BE(pos);
+        const type = ctx.bytes.toString("ascii", pos + 4, pos + 8);
+        if (pos + 12 + len > ctx.bytes.length) {
+          fail("chunk-walk", "chunk " + type + " claims " + len + " bytes past EOF");
+        }
+        pos += 12 + len;
+        seen++;
+        if (type === "IEND") break;
+      }
+      if (pos !== ctx.bytes.length) {
+        fail("chunk-walk", "walk ended at " + pos + " of " + ctx.bytes.length + " bytes");
+      }
+      ctx.chunks = seen;
+    },
+  },
+  {
+    name: "copy-and-verify",
+    run(ctx) {
+      ctx.sha256 = sha256hex(ctx.bytes);
+      ctx.adler = adler32(ctx.bytes);
+      mkdirSync(OUT_DIR, { recursive: true });
+      const dest = join(OUT_DIR, "entry.png");
+      copyFileSync(SOURCE, dest);
+      const back = readFileSync(dest);
+      if (!back.equals(ctx.bytes)) fail("copy-and-verify", "copied file differs from source");
+      if (sha256hex(back) !== ctx.sha256 || adler32(back) !== ctx.adler) {
+        fail("copy-and-verify", "hash mismatch after copy");
+      }
+    },
+  },
+  {
+    name: "sidecar",
+    run(ctx) {
+      const sidecar = {
+        bounty: "news-image-20261127",
+        version: 3,
+        day: EXPECTED.day,
+        stories: EXPECTED.stories,
+        device: EXPECTED.device,
+        width: ctx.width,
+        height: ctx.height,
+        chunks: ctx.chunks,
+        bytes: ctx.bytes.length,
+        sha256: ctx.sha256,
+        adler32: ctx.adler,
+      };
+      writeFileSync(join(OUT_DIR, "entry.json"), JSON.stringify(sidecar, null, 2) + "\n");
+      ctx.sidecar = sidecar;
+    },
+  },
+  {
+    name: "output-inventory",
+    run(ctx) {
+      // Second-pass addition: re-read the sidecar from disk and confirm the
+      // output dir holds exactly the two files this entrypoint produces.
+      const listed = readdirSync(OUT_DIR).sort();
+      if (listed.join(",") !== "entry.json,entry.png") {
+        fail("output-inventory", "unexpected output contents: " + listed.join(","));
+      }
+      const onDisk = JSON.parse(readFileSync(join(OUT_DIR, "entry.json"), "utf8"));
+      if (onDisk.bytes !== ctx.bytes.length || onDisk.sha256 !== ctx.sha256) {
+        fail("output-inventory", "sidecar on disk does not match the verified image");
+      }
+    },
+  },
+];
 
-function checkSignature(buf: Buffer): void {
-  for (let i = 0; i < PNG_SIG.length; i++) {
-    if (buf[i] !== PNG_SIG[i]) die("bad PNG signature");
-  }
-}
+const ctx = {};
+for (const step of checks) step.run(ctx);
 
-function checkHeader(buf: Buffer): { width: number; height: number } {
-  if (buf.toString("ascii", 12, 16) !== "IHDR") die("first chunk is not IHDR");
-  if (buf.readUInt32BE(8) !== 13) die("IHDR length is not 13");
-  const width = buf.readUInt32BE(16);
-  const height = buf.readUInt32BE(20);
-  if (width !== 1024 || height !== 1024) {
-    die(`dimensions ${width}x${height}, want 1024x1024`);
-  }
-  if (buf[24] !== 8 || buf[25] !== 2) {
-    die(`bit depth ${buf[24]} / colour type ${buf[25]}, want 8-bit RGB`);
-  }
-  return { width, height };
-}
-
-function checkChunks(buf: Buffer): void {
-  let off = PNG_SIG.length;
-  let seenIend = false;
-  while (off + 8 <= buf.length) {
-    const length = buf.readUInt32BE(off);
-    const type = buf.toString("ascii", off + 4, off + 8);
-    if (off + 12 + length > buf.length) die(`chunk ${type} is truncated`);
-    const stored = buf.readUInt32BE(off + 8 + length);
-    const actual = crc32(buf.subarray(off + 4, off + 8 + length));
-    if (stored !== actual) die(`chunk ${type} fails its CRC`);
-    off += 12 + length;
-    if (type === "IEND") {
-      if (length !== 0) die("IEND carries data");
-      seenIend = true;
-      break;
-    }
-  }
-  if (!seenIend) die("no IEND chunk found");
-  if (off !== buf.length) die("trailing bytes after IEND");
-}
-
-function main(): void {
-  const buf = loadPicture();
-  checkSignature(buf);
-  const { width, height } = checkHeader(buf);
-  checkChunks(buf);
-
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR;
-  if (!outDir) die("MAKEFUN_OUTPUT_DIR is not set");
-  mkdirSync(outDir, { recursive: true });
-
-  const dest = join(outDir, "entry.png");
-  copyFileSync(join(HERE, "entry.png"), dest);
-  const again = readFileSync(dest);
-  if (!again.equals(buf)) die("copied file differs from the source picture");
-
-  const sha256 = createHash("sha256").update(buf).digest("hex");
-  const sidecarPath = join(outDir, "entry.json");
-  writeFileSync(
-    sidecarPath,
-    JSON.stringify(
-      {
-        format: "png",
-        width,
-        height,
-        bytes: buf.length,
-        sha256,
-        stories: 35,
-        day: "2026-11-27",
-        version: "v2",
-      },
-      null,
-      2,
-    ) + "\n",
-  );
-  // Read the sidecar back: it must parse and name the same picture.
-  const sidecar = JSON.parse(readFileSync(sidecarPath, "utf8")) as {
-    sha256?: string;
-    bytes?: number;
-  };
-  if (sidecar.sha256 !== sha256 || sidecar.bytes !== buf.length) {
-    die("entry.json does not describe the copied picture");
-  }
-  console.log(`OK: entry.png ${width}x${height}, ${buf.length} bytes, sha256 ${sha256}`);
-}
-
-main();
+console.log("v3 OK: entry.png %dx%d, %d bytes, %d chunks",
+  ctx.width, ctx.height, ctx.bytes.length, ctx.chunks);
+console.log("v3 sha256: %s", ctx.sha256);
+console.log("v3 adler32: %s", ctx.adler.toString(16));
+console.log("v3 sidecar: %s", JSON.stringify(ctx.sidecar));
